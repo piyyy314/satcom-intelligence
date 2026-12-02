@@ -170,26 +170,63 @@ export const AITechnician: React.FC<Props> = ({ context, telemetry, isStealthMod
       isManualOverride: Object.values(overrides).some(v => v !== null)
     };
 
+    let streamedMessageCreated = false;
     const result = await getTroubleshootingAdvice(currentInput, { ...context, isStealthMode }, activeTelemetry, {
       thinking: isThinking,
       useSearch: useSearch,
       useMaps: true,
-      mediaData: currentFiles.map(f => ({ data: f.data, mimeType: f.mimeType }))
+      mediaData: currentFiles.map(f => ({ data: f.data, mimeType: f.mimeType })),
+      onChunk: (partialText) => {
+        if (!streamedMessageCreated) {
+          streamedMessageCreated = true;
+          setMessages(prev => [...prev, {
+            role: 'assistant' as const,
+            content: partialText,
+            timestamp: new Date(),
+            isCode: partialText.includes('```'),
+          }]);
+        } else {
+          setMessages(prev => {
+            const updated = [...prev];
+            const last = updated[updated.length - 1];
+            if (last && last.role === 'assistant') {
+              updated[updated.length - 1] = {
+                ...last,
+                content: partialText,
+                isCode: partialText.includes('```'),
+              };
+            }
+            return updated;
+          });
+        }
+      }
     });
 
-    if (result.error === "KEY_AUTH_FAILURE") {
-       (window as any).aistudio?.openSelectKey();
+    const finalContent = result.text || 'COMM_FAILURE: Satellite link timed out.';
+    if (streamedMessageCreated) {
+      setMessages(prev => {
+        const updated = [...prev];
+        const last = updated[updated.length - 1];
+        if (last && last.role === 'assistant') {
+          updated[updated.length - 1] = {
+            ...last,
+            content: finalContent,
+            isCode: finalContent.includes('```'),
+            grounding: result.grounding
+          };
+        }
+        return updated;
+      });
+    } else {
+      const assistantMessage = { 
+        role: 'assistant' as const, 
+        content: finalContent, 
+        timestamp: new Date(),
+        isCode: finalContent.includes('```'),
+        grounding: result.grounding
+      };
+      setMessages(prev => [...prev, assistantMessage]);
     }
-
-    const assistantMessage = { 
-      role: 'assistant' as const, 
-      content: result.text || 'COMM_FAILURE: Satellite link timed out.', 
-      timestamp: new Date(),
-      isCode: result.text?.includes('```'),
-      grounding: result.grounding
-    };
-    
-    setMessages(prev => [...prev, assistantMessage]);
     setIsLoading(false);
   };
 

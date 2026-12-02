@@ -1,5 +1,3 @@
-import { GoogleGenAI, Modality } from "@google/genai";
-
 let audioCtx: AudioContext | null = null;
 
 const getAudioContext = () => {
@@ -18,13 +16,13 @@ const decodeBase64 = (base64: string) => {
   return bytes;
 };
 
-const decodeAudioData = async (
+const decodeRawPcmData = async (
   data: Uint8Array,
   ctx: AudioContext,
   sampleRate: number,
   numChannels: number
 ): Promise<AudioBuffer> => {
-  const dataInt16 = new Int16Array(data.buffer);
+  const dataInt16 = new Int16Array(data.buffer, data.byteOffset, Math.floor(data.byteLength / 2));
   const frameCount = dataInt16.length / numChannels;
   const buffer = ctx.createBuffer(numChannels, frameCount, sampleRate);
 
@@ -37,35 +35,53 @@ const decodeAudioData = async (
   return buffer;
 };
 
+const hasWavHeader = (bytes: Uint8Array): boolean => {
+  return (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 && // R
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x46 && // F
+    bytes[8] === 0x57 && // W
+    bytes[9] === 0x41 && // A
+    bytes[10] === 0x56 && // V
+    bytes[11] === 0x45 // E
+  );
+};
+
 export const playSystemVoice = async (text: string) => {
   try {
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash-preview-tts",
-      contents: [{ parts: [{ text: `Announce with military precision: ${text}` }] }],
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: 'Kore' },
-          },
-        },
-      },
+    const response = await fetch("/api/gemini/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
     });
 
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!response.ok) {
+      return;
+    }
+
+    const data = await response.json();
+    const base64Audio = data?.audioBase64;
     if (!base64Audio) return;
 
     const ctx = getAudioContext();
-    if (ctx.state === 'suspended') await ctx.resume();
+    if (ctx.state === "suspended") await ctx.resume();
 
-    const audioData = decodeBase64(base64Audio);
-    const audioBuffer = await decodeAudioData(audioData, ctx, 24000, 1);
-    
+    const audioBytes = decodeBase64(base64Audio);
+    let audioBuffer: AudioBuffer;
+
+    if (hasWavHeader(audioBytes) || data.mimeType === "audio/wav") {
+      const bufferCopy = audioBytes.buffer.slice(audioBytes.byteOffset, audioBytes.byteOffset + audioBytes.byteLength);
+      audioBuffer = await ctx.decodeAudioData(bufferCopy);
+    } else {
+      audioBuffer = await decodeRawPcmData(audioBytes, ctx, 24000, 1);
+    }
+
     const source = ctx.createBufferSource();
     const gainNode = ctx.createGain();
     gainNode.gain.value = 0.5;
-    
+
     source.buffer = audioBuffer;
     source.connect(gainNode);
     gainNode.connect(ctx.destination);

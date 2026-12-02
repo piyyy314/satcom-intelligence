@@ -1,228 +1,175 @@
-
-import { GoogleGenAI, Type, FunctionDeclaration, Content, Modality, GenerateContentResponse } from "@google/genai";
-
-// Tool Definition
-const terminalSensorTool: FunctionDeclaration = {
-  name: "read_terminal_sensors",
-  description: "Reads live sensor telemetry from the local VSAT terminal hardware. Returns SNR, power levels, temperature, and packet stats.",
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      status: { type: Type.STRING, description: "Current hardware status" }
-    },
-  },
-};
-
-const getAiInstance = () => new GoogleGenAI({ 
-  apiKey: process.env.API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-});
+export interface TroubleshootingOptions {
+  thinking?: boolean;
+  useSearch?: boolean;
+  useMaps?: boolean;
+  mediaData?: { data: string; mimeType: string }[];
+  onChunk?: (partialText: string) => void;
+}
 
 export const getTroubleshootingAdvice = async (
-  issue: string, 
-  context?: any, 
-  telemetry?: any, 
-  options: { thinking?: boolean, useSearch?: boolean, useMaps?: boolean, mediaData?: { data: string, mimeType: string }[] } = {}
-) => {
-  const ai = getAiInstance();
-  const modelId = options.thinking ? 'gemini-3.1-pro-preview' : 'gemini-3.5-flash';
-  
-  const systemInstruction = `
-    You are the 'SatExpert Tactical Intelligence Agent' (STIA).
-    MISSION: Provide high-level technical SatCom intelligence and cyber defense maneuvers.
-    
-    ENVIRONMENT:
-    - LAT: ${context?.lat ?? 'N/A'}, LNG: ${context?.lng ?? 'N/A'}
-    - TARGET_ASSET: ${context?.satName ?? 'N/A'}
-    - DEFCON: ${context?.defcon ?? 5}
-    - EW_JAMMING: ${context?.isJamming ? 'YES' : 'NO'}
-    - STEALTH_PROTOCOL: ${context?.isStealthMode ? 'ACTIVE' : 'INACTIVE'}
-    
-    INSTRUCTIONS:
-    - If thinking mode is active, provide deep technical reasoning for VSAT infrastructure.
-    - If search is enabled, ground your response in the latest satellite launches and security CVEs.
-    - ALWAYS return helpful metadata if grounding chunks are present.
-    
-    TONE: Clinical, authoritative, military-grade. Use tactical jargon (e.g., 'EIRP saturation', 'FEC degradation').
-  `;
-
+  issue: string,
+  context?: any,
+  telemetry?: any,
+  options: TroubleshootingOptions = {}
+): Promise<{ text: string; grounding?: any[]; error?: string }> => {
   try {
-    const tools: any[] = [];
-    if (options.useSearch) tools.push({ googleSearch: {} });
-    if (options.useMaps) tools.push({ googleMaps: {} });
-    tools.push({ functionDeclarations: [terminalSensorTool] });
-
-    const parts: any[] = [{ text: "STIA_COMMAND: " + issue }];
-    if (options.mediaData) {
-      options.mediaData.forEach(m => {
-        parts.push({ inlineData: m });
-      });
-    }
-
-    const contents: Content[] = [{ role: 'user', parts }];
-    const config: any = {
-      systemInstruction,
-      tools: tools.length > 0 ? tools : undefined,
-    };
-
-    if (options.thinking) {
-      config.thinkingConfig = { thinkingBudget: 32768 };
-    }
-
-    if (options.useMaps && context?.lat) {
-      config.toolConfig = {
-        includeServerSideToolInvocations: true,
-        retrievalConfig: {
-          latLng: { latitude: context.lat, longitude: context.lng }
-        }
-      };
-    } else if (options.useSearch) {
-      config.toolConfig = {
-        includeServerSideToolInvocations: true
-      };
-    }
-
-    let response = await ai.models.generateContent({
-      model: modelId,
-      contents,
-      config,
+    const response = await fetch("/api/gemini/troubleshoot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        issue,
+        context,
+        telemetry,
+        options: {
+          thinking: options.thinking,
+          useSearch: options.useSearch,
+          useMaps: options.useMaps,
+          mediaData: options.mediaData,
+        },
+      }),
     });
 
-    const functionCalls = response.functionCalls;
-    if (functionCalls && functionCalls.length > 0) {
-        const call = functionCalls[0];
-        if (call.name === 'read_terminal_sensors') {
-            contents.push(response.candidates![0].content);
-            contents.push({
-                role: 'tool',
-                parts: [{
-                    functionResponse: {
-                        name: 'read_terminal_sensors',
-                        response: { result: telemetry }
-                    }
-                }]
-            });
-            
-            response = await ai.models.generateContent({
-                model: modelId,
-                contents,
-                config
-            });
-        }
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      return {
+        error: errData.code || "GEMINI_API_ERROR",
+        text: errData.error || "SYSTEM_HALT: INTEL_UPLINK_FAILURE.",
+      };
     }
 
-    let output = response.text || "";
+    if (!response.body) {
+      return { error: "STREAM_UNAVAILABLE", text: "SYSTEM_HALT: INTEL_UPLINK_FAILURE." };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let accumulated = "";
+    let finalGrounding: any[] = [];
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split("\n\n");
+      buffer = events.pop() ?? "";
+
+      for (const rawEvent of events) {
+        const line = rawEvent
+          .split("\n")
+          .find((l) => l.startsWith("data:"));
+        if (!line) continue;
+
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr) continue;
+
+        const payload = JSON.parse(jsonStr);
+        if (payload.type === "chunk" && typeof payload.text === "string") {
+          accumulated += payload.text;
+          options.onChunk?.(accumulated);
+        } else if (payload.type === "done") {
+          if (typeof payload.text === "string" && payload.text.length > 0) {
+            accumulated = payload.text;
+          }
+          if (Array.isArray(payload.grounding)) {
+            finalGrounding = payload.grounding;
+          }
+        } else if (payload.type === "error") {
+          return {
+            error: payload.code || "GEMINI_API_ERROR",
+            text: payload.error || "SYSTEM_HALT: INTEL_UPLINK_FAILURE.",
+          };
+        }
+      }
+    }
+
     return {
-      text: output,
-      grounding: response.candidates?.[0]?.groundingMetadata?.groundingChunks || []
+      text: accumulated,
+      grounding: finalGrounding,
     };
-  } catch (error: any) {
+  } catch (error) {
     console.error("STIA_CRITICAL_ERROR", error);
-    if (error.message?.includes("Requested entity was not found")) {
-      return { error: "KEY_AUTH_FAILURE", text: "STIA_HALT: Advanced API Key required for this operation." };
-    }
-    return { text: "SYSTEM_HALT: INTEL_UPLINK_FAILURE. CHECK_ENCRYPTION_LAYER." };
+    return {
+      error: "NETWORK_ERROR",
+      text: "SYSTEM_HALT: INTEL_UPLINK_FAILURE. CHECK_ENCRYPTION_LAYER.",
+    };
   }
 };
 
-export const generateTacticalImage = async (prompt: string, aspectRatio: string = "16:9", size: string = "1K") => {
-  const ai = getAiInstance();
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-image',
-      contents: { parts: [{ text: `High-fidelity tactical satellite visualization: ${prompt}. Professional technical military style.` }] },
-      config: {
-        imageConfig: {
-          aspectRatio: aspectRatio as any,
-          imageSize: size as any
-        }
-      }
-    });
+export const generateTacticalImage = async (
+  prompt: string,
+  aspectRatio: string = "16:9",
+  size: string = "1K"
+): Promise<string | null> => {
+  const response = await fetch("/api/gemini/media/image", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt, aspectRatio, size }),
+  });
 
-    for (const part of response.candidates![0].content.parts) {
-      if (part.inlineData) {
-        return `data:image/png;base64,${part.inlineData.data}`;
-      }
-    }
-    return null;
-  } catch (err: any) {
-    console.error("IMAGE_GEN_ERROR", err);
-    if (err.message?.includes("Requested entity was not found")) throw new Error("KEY_AUTH_FAILURE");
-    return null;
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || "IMAGE_GEN_ERROR");
   }
+  return data.imageUrl || null;
 };
 
-export const editTacticalImage = async (base64Image: string, prompt: string) => {
-  const ai = getAiInstance();
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash-image',
-      contents: {
-        parts: [
-          { inlineData: { data: base64Image.split(',')[1], mimeType: 'image/png' } },
-          { text: `Apply tactical overlay: ${prompt}. Maintain technical accuracy.` }
-        ]
-      }
-    });
+export const editTacticalImage = async (base64Image: string, prompt: string): Promise<string | null> => {
+  const response = await fetch("/api/gemini/media/image-edit", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ base64Image, prompt }),
+  });
 
-    for (const part of response.candidates![0].content.parts) {
-      if (part.inlineData) {
-        return `data:image/png;base64,${part.inlineData.data}`;
-      }
-    }
-    return null;
-  } catch (err) {
-    console.error("IMAGE_EDIT_ERROR", err);
-    return null;
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || "IMAGE_EDIT_ERROR");
   }
+  return data.imageUrl || null;
 };
 
-export const generateTacticalVideo = async (prompt: string, orientation: '16:9' | '9:16' = '16:9', startImage?: string) => {
-  const ai = getAiInstance();
-  try {
-    let operation = await ai.models.generateVideos({
-      model: 'veo-3.1-fast-generate-preview',
-      prompt: `Cinematic tactical satellite mission sequence: ${prompt}`,
-      image: startImage ? {
-        imageBytes: startImage.split(',')[1],
-        mimeType: 'image/png'
-      } : undefined,
-      config: {
-        numberOfVideos: 1,
-        resolution: '720p',
-        aspectRatio: orientation
-      }
-    });
+export const generateTacticalVideo = async (
+  prompt: string,
+  orientation: "16:9" | "9:16" = "16:9",
+  startImage?: string
+): Promise<string | null> => {
+  const response = await fetch("/api/gemini/media/video", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt, orientation, startImage }),
+  });
 
-    while (!operation.done) {
-      await new Promise(resolve => setTimeout(resolve, 5000));
-      operation = await ai.operations.getVideosOperation({ operation: operation });
-    }
-
-    const downloadLink = operation.response?.generatedVideos?.[0]?.video?.uri;
-    const response = await fetch(`${downloadLink}&key=${process.env.API_KEY}`);
-    const blob = await response.blob();
-    return URL.createObjectURL(blob);
-  } catch (err: any) {
-    console.error("VIDEO_GEN_ERROR", err);
-    if (err.message?.includes("Requested entity was not found")) throw new Error("KEY_AUTH_FAILURE");
-    return null;
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || "VIDEO_GEN_ERROR");
   }
+
+  if (!data.videoBase64) return null;
+  const binary = atob(data.videoBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: data.mimeType || "video/mp4" });
+  return URL.createObjectURL(blob);
 };
 
-export const transcribeAudio = async (base64Audio: string) => {
-  const ai = getAiInstance();
+export const transcribeAudio = async (
+  base64Audio: string,
+  mimeType: string = "audio/pcm;rate=16000"
+): Promise<string> => {
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash',
-      contents: {
-        parts: [
-          { inlineData: { data: base64Audio, mimeType: 'audio/pcm;rate=16000' } },
-          { text: "Transcribe the tactical comms precisely." }
-        ]
-      }
+    const response = await fetch("/api/gemini/transcribe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ audioBase64: base64Audio, mimeType }),
     });
-    return response.text;
+    if (!response.ok) {
+      return "[COMM_INTERFERENCE]";
+    }
+    const data = await response.json();
+    return data.text || "";
   } catch (err) {
     console.error("TRANSCRIPTION_ERROR", err);
     return "[COMM_INTERFERENCE]";
@@ -230,84 +177,63 @@ export const transcribeAudio = async (base64Audio: string) => {
 };
 
 export const getWarGamesTurn = async (history: any[], objective: string) => {
-  const ai = getAiInstance();
-  const systemInstruction = `
-    You are a 'War Games Cyber-Orchestrator'. Simulate turns in a conflict for a SatCom link.
-    - RED: Targeted Strike Team.
-    - BLUE: Network Hardening Team.
-    Respond strictly in the provided JSON schema.
-  `;
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash',
-      contents: [{ role: 'user', parts: [{ text: `SIM_HISTORY: ${JSON.stringify(history)}. OBJECTIVE: ${objective}` }] }],
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            redTeamAction: { type: Type.OBJECT, properties: { action: { type: Type.STRING }, rationale: { type: Type.STRING } }, required: ['action', 'rationale'] },
-            blueTeamAction: { type: Type.OBJECT, properties: { action: { type: Type.STRING }, rationale: { type: Type.STRING } }, required: ['action', 'rationale'] },
-            systemStateChange: { type: Type.OBJECT, properties: { narrative: { type: Type.STRING }, link_integrity_delta: { type: Type.NUMBER }, threat_level: { type: Type.STRING } }, required: ['narrative', 'link_integrity_delta', 'threat_level'] },
-            isObjectiveMet: { type: Type.BOOLEAN }
-          },
-          required: ['redTeamAction', 'blueTeamAction', 'systemStateChange', 'isObjectiveMet']
-        },
-      },
+    const response = await fetch("/api/gemini/wargames/turn", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ history, objective }),
     });
-    return JSON.parse(response.text.trim());
-  } catch (error) { return null; }
+    if (!response.ok) return null;
+    return await response.json();
+  } catch (error) {
+    console.error("WARGAMES_TURN_ERROR", error);
+    return null;
+  }
 };
 
-export const generateWarGamesReport = async (history: any[], objective: string) => {
-  const ai = getAiInstance();
+export const generateWarGamesReport = async (history: any[], objective: string): Promise<string> => {
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.1-pro-preview',
-      contents: [{ role: 'user', parts: [{ text: `Final Combat Log: ${JSON.stringify(history)}` }] }],
-      config: {
-        systemInstruction: "Generate a professional Post-Action Report (AAR) for this SatCom cyber engagement simulation.",
-      },
+    const response = await fetch("/api/gemini/wargames/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ history, objective }),
     });
-    return response.text;
-  } catch (error) { return "ERROR: REPORT_COMPILATION_FAILED."; }
+    if (!response.ok) return "ERROR: REPORT_COMPILATION_FAILED.";
+    const data = await response.json();
+    return data.text || "ERROR: REPORT_COMPILATION_FAILED.";
+  } catch (error) {
+    console.error("WARGAMES_REPORT_ERROR", error);
+    return "ERROR: REPORT_COMPILATION_FAILED.";
+  }
 };
 
 export const analyzeInterceptedSignal = async (params: any) => {
-  const ai = getAiInstance();
   try {
-    const response = await ai.models.generateContent({
-        model: 'gemini-3.5-flash',
-        contents: [{ role: 'user', parts: [{ text: "Analyze Intercept: " + JSON.stringify(params) }] }],
-        config: {
-            systemInstruction: "You are a SIGINT analyst. Provide a tactical assessment of the radio signal provided.",
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                probableOrigin: { type: Type.STRING },
-                suspectedPurpose: { type: Type.STRING },
-                threatLevel: { type: Type.STRING },
-                encryptionType: { type: Type.STRING },
-                suggestedKeyFragment: { type: Type.STRING },
-              },
-              required: ['probableOrigin', 'suspectedPurpose', 'threatLevel', 'encryptionType', 'suggestedKeyFragment']
-            },
-        },
+    const response = await fetch("/api/gemini/sigint/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ params }),
     });
-    return JSON.parse(response.text.trim());
-  } catch(error) { return null; }
+    if (!response.ok) return null;
+    return await response.json();
+  } catch (error) {
+    console.error("SIGINT_ANALYZE_ERROR", error);
+    return null;
+  }
 };
 
-export const generateDecryptedMessage = async (analysis: any) => {
-    const ai = getAiInstance();
-    try {
-        const response = await ai.models.generateContent({
-            model: 'gemini-3.5-flash',
-            contents: [{ role: 'user', parts: [{ text: "Decrypt payload based on analysis." }] }],
-            config: { systemInstruction: "Generate a tactical decrypted text message based on the SIGINT analysis. Military tone." },
-        });
-        return response.text;
-    } catch(error) { return " // ...PACKET_LOSS_CRITICAL... //"; }
+export const generateDecryptedMessage = async (analysis: any): Promise<string> => {
+  try {
+    const response = await fetch("/api/gemini/sigint/decrypt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ analysis }),
+    });
+    if (!response.ok) return " // ...PACKET_LOSS_CRITICAL... //";
+    const data = await response.json();
+    return data.text || " // ...PACKET_LOSS_CRITICAL... //";
+  } catch (error) {
+    console.error("SIGINT_DECRYPT_ERROR", error);
+    return " // ...PACKET_LOSS_CRITICAL... //";
+  }
 };
