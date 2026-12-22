@@ -1,15 +1,20 @@
-# SatExpert Tactical SatCom Intelligence (TSI) 🛰️🛡️
+<div align="center">
 
-[![CI Pipeline](https://github.com/baalbek/satexpert-tactical-satcom-intelligence/actions/workflows/ci.yml/badge.svg)](https://github.com/baalbek/satexpert-tactical-satcom-intelligence/actions)
-[![NIST FIPS 203](https://img.shields.io/badge/NIST-FIPS%20203%20(ML--KEM)-blueviolet.svg)](https://csrc.nist.gov/pubs/fips/203/final)
-[![NIST FIPS 204](https://img.shields.io/badge/NIST-FIPS%20204%20(ML--DSA)-indigo.svg)](https://csrc.nist.gov/pubs/fips/204/final)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.8+-blue.svg)](https://www.typescriptlang.org/)
-[![React 19](https://img.shields.io/badge/React-19.2+-61dafb.svg)](https://react.dev/)
-[![Vite](https://img.shields.io/badge/Vite-6.2+-646cff.svg)](https://vitejs.dev/)
-[![WebAssembly](https://img.shields.io/badge/Wasm-Compiled%20PQC-green.svg)](https://webassembly.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+# ◈ SATCOM // TACTICAL INTELLIGENCE WORKSPACE
 
-> **Tactical SatCom Intelligence (TSI)** is a defense-grade, post-quantum resilient satellite ground station operations and RF intelligence toolkit designed for VSAT engineers, tactical communicators, and defense telemetry operators in contested electromagnetic environments.
+**SATELLITE LINK ANALYSIS · PQC EXPERIMENTS · RF ENGINEERING TOOLS**
+
+[![CI](https://github.com/piyyy314/satcom-intelligence/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/piyyy314/satcom-intelligence/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-16a34a.svg?style=for-the-badge)](LICENSE)
+[![React 19](https://img.shields.io/badge/React-19-61dafb.svg?style=for-the-badge&logo=react)](https://react.dev/)
+[![TypeScript 5.8](https://img.shields.io/badge/TypeScript-5.8-3178c6.svg?style=for-the-badge&logo=typescript)](https://www.typescriptlang.org/)
+[![Vite 6](https://img.shields.io/badge/Vite-6-646cff.svg?style=for-the-badge&logo=vite)](https://vite.dev/)
+
+*A SATCOM research and engineering toolkit for link-budget concepts, telemetry visualization, cryptographic experiments, and ground-station workflows.*
+
+**Assurance boundary:** CI verifies typechecking and build only. PQC standards references do not establish FIPS validation, RF hardware certification, or operational satellite connectivity.
+
+</div>
 
 ---
 
